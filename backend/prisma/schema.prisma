@@ -1,0 +1,242 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  OWNER
+  MANAGER
+  ATTENDANT
+}
+
+enum PumpStatus {
+  ACTIVE
+  OUT_OF_SERVICE
+}
+
+enum ShiftStatus {
+  SCHEDULED
+  ACTIVE
+  CLOSED
+  RECONCILED
+  CANCELLED
+}
+
+enum PaymentMethod {
+  CASH
+  MOBILE_MONEY
+  CARD
+}
+
+enum NotificationType {
+  LOW_STOCK
+  FUEL_DELIVERY
+  SHIFT_STARTED
+  SHIFT_ENDED
+  SHIFT_RECONCILIATION
+  SALE_RECORDED
+}
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  fullName     String
+  username     String   @unique
+  email        String   @unique
+  passwordHash String
+  role         Role
+  isActive     Boolean  @default(true)
+  /// Incremented on logout / deactivation / password reset; invalidates previously issued JWTs.
+  tokenVersion Int      @default(0)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  shifts           Shift[]                @relation("AttendantShifts")
+  assignedShifts   Shift[]                @relation("ShiftAssigner")
+  deliveries       FuelDelivery[]
+  reconciliations  ShiftReconciliation[]
+  notifications    Notification[]
+
+  @@index([role, isActive])
+}
+
+model FuelType {
+  id               String   @id @default(uuid()) @db.Uuid
+  name             String   @unique
+  code             String   @unique
+  currentUnitPrice Decimal  @db.Decimal(12, 2)
+  isActive         Boolean  @default(true)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  tanks      FuelTank[]
+  pumps      Pump[]
+  sales      Sale[]
+  deliveries FuelDelivery[]
+}
+
+model FuelTank {
+  id                      String   @id @default(uuid()) @db.Uuid
+  name                    String   @unique
+  fuelTypeId              String   @db.Uuid
+  capacityLitres          Decimal  @db.Decimal(12, 3)
+  currentQuantityLitres   Decimal  @db.Decimal(12, 3)
+  lowStockThresholdLitres Decimal  @db.Decimal(12, 3)
+  /// True while the tank is in an (already notified) low-stock condition. Used to de-duplicate LOW_STOCK notifications.
+  lowStockAlerted         Boolean  @default(false)
+  isActive                Boolean  @default(true)
+  createdAt               DateTime @default(now())
+  updatedAt               DateTime @updatedAt
+
+  fuelType   FuelType       @relation(fields: [fuelTypeId], references: [id], onDelete: Restrict)
+  pumps      Pump[]
+  deliveries FuelDelivery[]
+
+  @@index([fuelTypeId])
+}
+
+model Pump {
+  id         String     @id @default(uuid()) @db.Uuid
+  pumpNumber Int        @unique
+  tankId     String     @db.Uuid
+  /// Denormalised from the tank (always kept equal to tank.fuelTypeId by the service layer).
+  fuelTypeId String     @db.Uuid
+  status     PumpStatus @default(ACTIVE)
+  createdAt  DateTime   @default(now())
+  updatedAt  DateTime   @updatedAt
+
+  tank     FuelTank @relation(fields: [tankId], references: [id], onDelete: Restrict)
+  fuelType FuelType @relation(fields: [fuelTypeId], references: [id], onDelete: Restrict)
+  sales    Sale[]
+
+  @@index([tankId])
+  @@index([fuelTypeId])
+}
+
+model Supplier {
+  id            String   @id @default(uuid()) @db.Uuid
+  name          String   @unique
+  contactPerson String?
+  phone         String
+  email         String?
+  address       String?
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  deliveries FuelDelivery[]
+}
+
+model FuelDelivery {
+  id               String   @id @default(uuid()) @db.Uuid
+  supplierId       String   @db.Uuid
+  tankId           String   @db.Uuid
+  fuelTypeId       String   @db.Uuid
+  quantityLitres   Decimal  @db.Decimal(12, 3)
+  unitCost         Decimal  @db.Decimal(12, 2)
+  totalCost        Decimal  @db.Decimal(14, 2)
+  invoiceReference String
+  deliveredAt      DateTime
+  recordedByUserId String   @db.Uuid
+  createdAt        DateTime @default(now())
+
+  supplier   Supplier @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  tank       FuelTank @relation(fields: [tankId], references: [id], onDelete: Restrict)
+  fuelType   FuelType @relation(fields: [fuelTypeId], references: [id], onDelete: Restrict)
+  recordedBy User     @relation(fields: [recordedByUserId], references: [id], onDelete: Restrict)
+
+  @@unique([supplierId, invoiceReference])
+  @@index([deliveredAt])
+  @@index([tankId])
+}
+
+model Shift {
+  id                  String      @id @default(uuid()) @db.Uuid
+  attendantId         String      @db.Uuid
+  assignedByUserId    String      @db.Uuid
+  status              ShiftStatus @default(SCHEDULED)
+  scheduledStartAt    DateTime
+  scheduledEndAt      DateTime
+  startedAt           DateTime?
+  endedAt             DateTime?
+  /// Cumulative pump-totaliser reading (litres, all pumps) when the shift started.
+  openingMeterReading Decimal?    @db.Decimal(14, 3)
+  closingMeterReading Decimal?    @db.Decimal(14, 3)
+  /// Frozen from the shift's sales when the shift is closed.
+  totalLitresSold     Decimal     @default(0) @db.Decimal(14, 3)
+  totalSalesAmount    Decimal     @default(0) @db.Decimal(14, 2)
+  createdAt           DateTime    @default(now())
+  updatedAt           DateTime    @updatedAt
+
+  attendant      User                 @relation("AttendantShifts", fields: [attendantId], references: [id], onDelete: Restrict)
+  assignedBy     User                 @relation("ShiftAssigner", fields: [assignedByUserId], references: [id], onDelete: Restrict)
+  sales          Sale[]
+  reconciliation ShiftReconciliation?
+
+  @@index([attendantId, status])
+  @@index([status])
+  @@index([scheduledStartAt])
+}
+
+/// Review record of a closed shift. Meter readings and totals stay on Shift (single source);
+/// this table stores only what the reviewer saw/decided: the comparison snapshot, note, reviewer, time.
+model ShiftReconciliation {
+  id                 String   @id @default(uuid()) @db.Uuid
+  shiftId            String   @unique @db.Uuid
+  reconciledByUserId String   @db.Uuid
+  meterLitres        Decimal  @db.Decimal(14, 3)
+  recordedLitres     Decimal  @db.Decimal(14, 3)
+  /// meterLitres - recordedLitres (positive = fuel dispensed but not recorded as sales)
+  litresDiscrepancy  Decimal  @db.Decimal(14, 3)
+  recordedAmount     Decimal  @db.Decimal(14, 2)
+  reconciliationNote String?
+  reconciledAt       DateTime @default(now())
+
+  shift        Shift @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+  reconciledBy User  @relation(fields: [reconciledByUserId], references: [id], onDelete: Restrict)
+}
+
+model Sale {
+  id             String        @id @default(uuid()) @db.Uuid
+  saleReference  String        @unique
+  /// Optional client-supplied key making POST /sales safe to retry.
+  idempotencyKey String?       @unique
+  shiftId        String        @db.Uuid
+  pumpId         String        @db.Uuid
+  fuelTypeId     String        @db.Uuid
+  quantityLitres Decimal       @db.Decimal(12, 3)
+  unitPriceAtSale Decimal      @db.Decimal(12, 2)
+  totalAmount    Decimal       @db.Decimal(14, 2)
+  paymentMethod  PaymentMethod
+  soldAt         DateTime      @default(now())
+  createdAt      DateTime      @default(now())
+
+  shift    Shift    @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+  pump     Pump     @relation(fields: [pumpId], references: [id], onDelete: Restrict)
+  fuelType FuelType @relation(fields: [fuelTypeId], references: [id], onDelete: Restrict)
+
+  @@index([soldAt])
+  @@index([shiftId])
+  @@index([pumpId])
+  @@index([fuelTypeId])
+}
+
+model Notification {
+  id                String           @id @default(uuid()) @db.Uuid
+  recipientUserId   String           @db.Uuid
+  title             String
+  message           String
+  type              NotificationType
+  isRead            Boolean          @default(false)
+  relatedEntityType String?
+  relatedEntityId   String?
+  createdAt         DateTime         @default(now())
+  readAt            DateTime?
+
+  recipient User @relation(fields: [recipientUserId], references: [id], onDelete: Cascade)
+
+  @@index([recipientUserId, isRead, createdAt])
+}
